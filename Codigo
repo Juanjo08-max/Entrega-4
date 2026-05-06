@@ -1,0 +1,308 @@
+import machine
+import ssd1306
+import utime
+import urandom
+
+# ==========================================
+# CONFIGURACIÓN DE HARDWARE Y PINES
+# ==========================================
+I2C_SCL = 22
+I2C_SDA = 21
+PIN_BTN_UP = 12
+PIN_BTN_DOWN = 14
+PIN_BTN_START = 27
+PIN_BUZZER = 25
+
+SCREEN_WIDTH = 128
+SCREEN_HEIGHT = 64
+
+# ==========================================
+# MÁQUINA DE ESTADOS Y MODOS
+# ==========================================
+STATE_MENU = 0
+STATE_PLAYING = 1
+STATE_PAUSED = 2
+STATE_GAMEOVER = 3
+
+MODE_CLASSIC = 0
+MODE_TIME_ATTACK = 1
+MODE_HARDCORE = 2
+MODES_TEXT = ["Clasico", "Contra Tiempo", "Hardcore"]
+
+# ==========================================
+# CONTROLADOR DE AUDIO (PWM No Bloqueante)
+# ==========================================
+class SoundManager:
+    def __init__(self, pin):
+        self.pwm = machine.PWM(machine.Pin(pin))
+        self.pwm.duty(0)
+        self.timer = machine.Timer(0) # Hardware timer
+
+    def _stop_sound(self, timer):
+        self.pwm.duty(0)
+
+    def play_tone(self, freq, duration_ms):
+        self.pwm.freq(freq)
+        self.pwm.duty(512) # 50% duty cycle
+        # Timer ONE_SHOT para detener el sonido sin bloquear el código
+        self.timer.init(period=duration_ms, mode=machine.Timer.ONE_SHOT, callback=self._stop_sound)
+
+    def beep_menu(self): self.play_tone(1000, 50)
+    def beep_select(self): self.play_tone(1500, 100)
+    def beep_point(self): self.play_tone(2500, 30)
+    def chirp_gameover(self): self.play_tone(200, 500)
+
+# ==========================================
+# CONTROLADOR DE ENTRADAS (Interrupciones y Debounce)
+# ==========================================
+class InputManager:
+    def __init__(self):
+        self.up = machine.Pin(PIN_BTN_UP, machine.Pin.IN, machine.Pin.PULL_UP)
+        self.down = machine.Pin(PIN_BTN_DOWN, machine.Pin.IN, machine.Pin.PULL_UP)
+        self.start = machine.Pin(PIN_BTN_START, machine.Pin.IN, machine.Pin.PULL_UP)
+        
+        self.flag_up = False
+        self.flag_down = False
+        self.flag_start = False
+        self.last_press = 0
+
+        # IRQs
+        self.up.irq(trigger=machine.Pin.IRQ_FALLING, handler=self._isr_up)
+        self.down.irq(trigger=machine.Pin.IRQ_FALLING, handler=self._isr_down)
+        self.start.irq(trigger=machine.Pin.IRQ_FALLING, handler=self._isr_start)
+
+    def _debounce(self):
+        now = utime.ticks_ms()
+        if utime.ticks_diff(now, self.last_press) > 200:
+            self.last_press = now
+            return True
+        return False
+
+    def _isr_up(self, pin):
+        if self._debounce(): self.flag_up = True
+            
+    def _isr_down(self, pin):
+        if self._debounce(): self.flag_down = True
+            
+    def _isr_start(self, pin):
+        if self._debounce(): self.flag_start = True
+
+    def clear(self):
+        self.flag_up = False
+        self.flag_down = False
+        self.flag_start = False
+
+# ==========================================
+# OBJETOS DEL JUEGO
+# ==========================================
+class Player:
+    def __init__(self):
+        self.w = 8
+        self.h = 8
+        self.x = 10
+        self.y = SCREEN_HEIGHT // 2
+        self.speed = 4
+
+    def move_up(self):
+        self.y = max(10, self.y - self.speed) # 10 es para no pisar el HUD
+
+    def move_down(self):
+        self.y = min(SCREEN_HEIGHT - self.h, self.y + self.speed)
+
+    def draw(self, oled):
+        oled.fill_rect(self.x, self.y, self.w, self.h, 1)
+
+class Obstacle:
+    def __init__(self, speed):
+        self.w = urandom.randint(6, 12)
+        self.h = urandom.randint(10, 20)
+        self.x = SCREEN_WIDTH
+        self.y = urandom.randint(10, SCREEN_HEIGHT - self.h)
+        self.speed = speed
+        self.passed = False
+
+    def update(self):
+        self.x -= self.speed
+
+    def draw(self, oled):
+        oled.rect(int(self.x), self.y, self.w, self.h, 1)
+
+# ==========================================
+# MOTOR PRINCIPAL DEL JUEGO
+# ==========================================
+class GameEngine:
+    def __init__(self):
+        # I2C y OLED
+        i2c = machine.I2C(0, scl=machine.Pin(I2C_SCL), sda=machine.Pin(I2C_SDA), freq=400000)
+        self.oled = ssd1306.SSD1306_I2C(SCREEN_WIDTH, SCREEN_HEIGHT, i2c)
+        
+        self.audio = SoundManager(PIN_BUZZER)
+        self.inputs = InputManager()
+        
+        self.state = STATE_MENU
+        self.mode = MODE_CLASSIC
+        
+        self.last_tick = utime.ticks_ms()
+        self.fps_delay = 33 # ~30 FPS
+        
+        self._reset_game()
+
+    def _reset_game(self):
+        self.player = Player()
+        self.obstacles = []
+        self.score = 0
+        self.start_time = 0
+        self.game_time = 0
+        self.time_limit = 60 # Segundos para Time Attack
+        self.base_speed = 2
+        self.spawn_rate = 60 # Frames entre spawns
+        self.frame_count = 0
+        
+        if self.mode == MODE_HARDCORE:
+            self.base_speed = 4
+            self.spawn_rate = 30
+
+    def check_collision(self, player, obs):
+        # AABB (Axis-Aligned Bounding Box)
+        return (player.x < obs.x + obs.w and 
+                player.x + player.w > obs.x and 
+                player.y < obs.y + obs.h and 
+                player.y + player.h > obs.y)
+
+    def run(self):
+        while True:
+            now = utime.ticks_ms()
+            if utime.ticks_diff(now, self.last_tick) >= self.fps_delay:
+                self.oled.fill(0) # Limpiar buffer
+                
+                if self.state == STATE_MENU:
+                    self.update_menu()
+                elif self.state == STATE_PLAYING:
+                    self.update_playing()
+                elif self.state == STATE_PAUSED:
+                    self.update_paused()
+                elif self.state == STATE_GAMEOVER:
+                    self.update_gameover()
+                
+                self.oled.show() # Renderizar
+                self.last_tick = now
+
+    # --- LÓGICA DE ESTADOS ---
+
+    def update_menu(self):
+        self.oled.text("ESP32 RUNNER", 15, 5, 1)
+        self.oled.hline(0, 15, 128, 1)
+        
+        if self.inputs.flag_up:
+            self.mode = (self.mode - 1) % 3
+            self.audio.beep_menu()
+            self.inputs.clear()
+        if self.inputs.flag_down:
+            self.mode = (self.mode + 1) % 3
+            self.audio.beep_menu()
+            self.inputs.clear()
+        if self.inputs.flag_start:
+            self._reset_game()
+            self.start_time = utime.ticks_ms()
+            self.state = STATE_PLAYING
+            self.audio.beep_select()
+            self.inputs.clear()
+
+        for i, m in enumerate(MODES_TEXT):
+            y = 25 + (i * 12)
+            prefix = "> " if i == self.mode else "  "
+            self.oled.text(prefix + m, 10, y, 1)
+
+    def update_playing(self):
+        # Entradas
+        if self.inputs.flag_start:
+            self.state = STATE_PAUSED
+            self.inputs.clear()
+            self.audio.beep_select()
+            return
+            
+        if self.inputs.flag_up: self.player.move_up()
+        if self.inputs.flag_down: self.player.move_down()
+        self.inputs.clear()
+
+        # Temporización y Dificultad
+        self.game_time = utime.ticks_diff(utime.ticks_ms(), self.start_time) // 1000
+        
+        if self.mode == MODE_TIME_ATTACK:
+            if self.game_time >= self.time_limit:
+                self.state = STATE_GAMEOVER
+                self.audio.chirp_gameover()
+        else:
+            # Escalado progresivo de dificultad
+            current_speed = self.base_speed + (self.game_time // 10)
+            current_spawn_rate = max(15, self.spawn_rate - (self.game_time // 5))
+
+        self.frame_count += 1
+
+        # Spawn de obstáculos
+        if self.frame_count >= (current_spawn_rate if self.mode != MODE_TIME_ATTACK else self.spawn_rate):
+            self.obstacles.append(Obstacle(current_speed if self.mode != MODE_TIME_ATTACK else self.base_speed + 1))
+            self.frame_count = 0
+
+        # Actualizar y limpiar obstáculos
+        for obs in self.obstacles[:]:
+            obs.update()
+            # Detección de colisión AABB
+            if self.check_collision(self.player, obs):
+                self.state = STATE_GAMEOVER
+                self.audio.chirp_gameover()
+                
+            # Puntaje por evasión
+            if obs.x + obs.w < self.player.x and not obs.passed:
+                obs.passed = True
+                self.score += 10
+                self.audio.beep_point()
+                
+            if obs.x < -20:
+                self.obstacles.remove(obs)
+
+        # Puntaje por supervivencia (1 punto por segundo)
+        current_score = self.score + self.game_time
+
+        # Renderizado Juego
+        self.player.draw(self.oled)
+        for obs in self.obstacles:
+            obs.draw(self.oled)
+            
+        # Dibujar HUD
+        self.oled.hline(0, 9, 128, 1)
+        if self.mode == MODE_TIME_ATTACK:
+            self.oled.text(f"T:{self.time_limit - self.game_time}s P:{current_score}", 0, 0, 1)
+        else:
+            self.oled.text(f"Pts: {current_score}", 0, 0, 1)
+
+    def update_paused(self):
+        self.oled.text("PAUSA", 45, 25, 1)
+        self.oled.text("Press START", 20, 40, 1)
+        
+        if self.inputs.flag_start:
+            # Ajustar el start_time para no afectar el HUD
+            # Requiere lógica adicional de offset, aquí simplemente reanudamos
+            self.state = STATE_PLAYING
+            self.audio.beep_select()
+            self.inputs.clear()
+
+    def update_gameover(self):
+        self.oled.text("GAME OVER", 30, 20, 1)
+        self.oled.text(f"Puntos: {self.score + self.game_time}", 25, 35, 1)
+        self.oled.text("Start p/ Menu", 15, 50, 1)
+        
+        if self.inputs.flag_start:
+            self.state = STATE_MENU
+            self.audio.beep_select()
+            self.inputs.clear()
+
+# ==========================================
+# EJECUCIÓN
+# ==========================================
+if __name__ == "__main__":
+    try:
+        juego = GameEngine()
+        juego.run()
+    except KeyboardInterrupt:
+        print("Juego detenido.")
